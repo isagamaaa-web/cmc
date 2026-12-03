@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Search,
   RefreshCw,
@@ -25,7 +25,8 @@ import { ApiPanel } from "@/components/ApiPanel";
 import { GlassCard } from "@/components/GlassCard";
 import { toast } from "sonner";
 import { loadAudit, clearAudit, type StoredBooking, type AuditEntry } from "@/lib/bookings";
-import { getAdminEmail, updateCredentials, verifyPin } from "@/lib/admin-credentials";
+import { getAdminEmail, setAdminEmail } from "@/lib/admin-credentials";
+import { adminLogout, getAdminSession } from "@/lib/admin.functions";
 import { listPrices, updatePrices } from "@/lib/prices.functions";
 import {
   deleteAppointment,
@@ -86,20 +87,16 @@ function Admin() {
   const [query, setQuery] = useState("");
   const [authed, setAuthed] = useState(false);
 
-  useEffect(() => {
-    const ok = sessionStorage.getItem("cmc_admin") === "1";
-    if (!ok) {
-      navigate({ to: "/booking" });
-      return;
-    }
-    setAuthed(true);
-    fetchBookings();
-  }, [navigate]);
-
-  const fetchBookings = async () => {
+  const fetchBookings = useCallback(async () => {
     try {
       const result = await listAppointments();
-      if (!result.ok) throw new Error(result.error);
+      if (!result.ok) {
+        if (result.error === "Unauthorized.") {
+          navigate({ to: "/booking", replace: true });
+          return;
+        }
+        throw new Error(result.error);
+      }
 
       const mapped: StoredBooking[] = result.rows.map((row) => {
         const contact = splitEmail(row.notes);
@@ -122,7 +119,30 @@ function Admin() {
       console.error("Failed to fetch bookings from the server:", err);
       toast.error("Could not load appointments from the server.");
     }
-  };
+  }, [navigate]);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        // The server owns the session; sessionStorage is no longer a gate.
+        const session = await getAdminSession();
+        if (cancelled) return;
+        if (!session.ok) {
+          navigate({ to: "/booking", replace: true });
+          return;
+        }
+        setAuthed(true);
+        await fetchBookings();
+      } catch (err) {
+        console.error("Admin session check failed:", err);
+        if (!cancelled) navigate({ to: "/booking", replace: true });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [navigate, fetchBookings]);
 
   const [credOpen, setCredOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -188,28 +208,21 @@ function Admin() {
     toast.success(`Exported ${bookings.length} appointment${bookings.length === 1 ? "" : "s"}`);
   };
 
-  const signOut = () => {
+  const signOut = async () => {
+    try {
+      await adminLogout();
+    } catch {
+      /* the session expires on its own */
+    }
     sessionStorage.removeItem("cmc_admin");
-    sessionStorage.removeItem("cmc_admin_pin");
     navigate({ to: "/" });
   };
 
-  const adminPin = () => {
-    const pin = sessionStorage.getItem("cmc_admin_pin") ?? "";
-    if (!/^[0-9]{6}$/.test(pin)) {
-      toast.error("Please sign in with your PIN again to make changes.");
-      return null;
-    }
-    return pin;
-  };
-
   const toggleDone = async (id: string) => {
-    const pin = adminPin();
-    if (!pin) return;
     try {
       const booking = bookings.find((b) => b.id === id);
       const newDone = !booking?.done;
-      const result = await setAppointmentDone({ data: { id, done: newDone, pin } });
+      const result = await setAppointmentDone({ data: { id, done: newDone } });
       if (!result.ok) throw new Error(result.error);
       setBookings((prev) => prev.map((b) => (b.id === id ? { ...b, done: newDone } : b)));
     } catch (err) {
@@ -220,10 +233,8 @@ function Admin() {
 
   const remove = async (id: string) => {
     if (!confirm("Delete this appointment?")) return;
-    const pin = adminPin();
-    if (!pin) return;
     try {
-      const result = await deleteAppointment({ data: { id, pin } });
+      const result = await deleteAppointment({ data: { id } });
       if (!result.ok) throw new Error(result.error);
       setBookings((prev) => prev.filter((b) => b.id !== id));
     } catch (err) {
@@ -538,8 +549,8 @@ function CredentialsModal({ open, onClose }: { open: boolean; onClose: () => voi
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!verifyPin(currentPin)) {
-      setError("Current PIN is incorrect.");
+    if (!/^[0-9]{6}$/.test(currentPin)) {
+      setError("Enter your current 6-digit PIN.");
       return;
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
@@ -557,15 +568,14 @@ function CredentialsModal({ open, onClose }: { open: boolean; onClose: () => voi
 
     setSaving(true);
     try {
-      // Keep the server-side staff PIN in sync so admin actions keep working.
+      // The server verifies the current PIN and stores only a PBKDF2 hash.
       const result = await setStaffPin({ data: { currentPin, newPin: pin } });
       if (!result.ok) {
         setError(result.error);
         return;
       }
-      updateCredentials({ email, pin });
-      sessionStorage.setItem("cmc_admin_pin", pin);
-      toast.success("Admin email and PIN updated on this device.");
+      setAdminEmail(email);
+      toast.success("Admin email and PIN updated.");
       onClose();
     } catch {
       setError("Could not save the new PIN. Check your connection and try again.");

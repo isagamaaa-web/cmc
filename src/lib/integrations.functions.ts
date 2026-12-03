@@ -42,51 +42,30 @@ const ResetInput = z.object({ pin: PIN, target: z.enum(["chatbot", "database"]) 
 
 /* --------------------------------------------------------------- guardrails */
 
-const hits = new Map<string, { n: number; t: number }>();
-function throttled(ip: string, max = 10) {
-  const now = Date.now();
-  const cur = hits.get(ip);
-  if (!cur || now - cur.t > 60_000) {
-    hits.set(ip, { n: 1, t: now });
-    return false;
-  }
-  cur.n += 1;
-  if (hits.size > 5000) hits.clear();
-  return cur.n > max;
-}
-
+/**
+ * Every privileged integration call must come from a live admin session *and*
+ * carry the current PIN. Both checks are server-side; there is no client-side
+ * shortcut and no fallback PIN.
+ */
 async function guard(pin: string): Promise<string | null> {
-  const { getRequest } = await import("@tanstack/react-start/server");
-  const req = getRequest();
-  const ip =
-    req.headers.get("cf-connecting-ip") ??
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    "unknown";
-  if (throttled(ip)) return "Too many attempts. Try again in a minute.";
+  const [{ getRequest }, { clientIp, rateLimit }, auth] = await Promise.all([
+    import("@tanstack/react-start/server"),
+    import("@/lib/security.server"),
+    import("@/lib/staff-auth.server"),
+  ]);
 
-  const origin = req.headers.get("origin") ?? req.headers.get("referer") ?? "";
-  if (origin) {
-    try {
-      if (new URL(origin).host !== new URL(req.url).host) return "Blocked cross-site request.";
-    } catch {
-      return "Blocked cross-site request.";
-    }
+  if (!(await auth.isAdmin())) return "Please sign in again.";
+
+  let ip = "unknown";
+  try {
+    ip = clientIp(getRequest().headers);
+  } catch {
+    /* shared bucket */
   }
+  const limit = rateLimit(`integrations:${ip}`, 10, 60_000);
+  if (!limit.ok) return "Too many attempts. Try again in a minute.";
 
-  const buf = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(`cmc-price-admin:${pin}`),
-  );
-  const given = [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data } = await supabaseAdmin
-    .from("admin_config")
-    .select("pin_hash")
-    .eq("id", 1)
-    .maybeSingle();
-  const expected = (data as { pin_hash?: string } | null)?.pin_hash ?? "";
-  if (!expected || expected !== given) return "Incorrect staff PIN.";
+  if (!(await auth.verifyStaffPin(pin))) return "Incorrect staff PIN.";
   return null;
 }
 

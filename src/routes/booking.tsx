@@ -9,19 +9,12 @@ import { GlassCard } from "@/components/GlassCard";
 import { PrivacyPolicyLink } from "@/components/PrivacyPolicy";
 import { ScrollReveal } from "@/components/ScrollReveal";
 import { ALL_SERVICES } from "@/lib/clinic-data";
-import { getDeviceId, addBooking, type StoredBooking } from "@/lib/bookings";
+import { getDeviceId, addBooking, setBookingAccessToken, type StoredBooking } from "@/lib/bookings";
 import { queueBooking } from "@/lib/offline-queue";
 import { createAppointment } from "@/lib/appointments.functions";
+import { adminLogin } from "@/lib/admin.functions";
 
-import {
-  attemptsLeft,
-  blockedUntilLabel,
-  isAdminEmail,
-  isBlocked,
-  registerFailedAttempt,
-  resetAttempts,
-  verifyPin,
-} from "@/lib/admin-credentials";
+import { isAdminEmail } from "@/lib/admin-credentials";
 
 export const Route = createFileRoute("/booking")({
   head: () => ({
@@ -174,6 +167,11 @@ function Booking() {
       });
 
       if (result.ok) {
+        try {
+          setBookingAccessToken(booking.id, result.token);
+        } catch {
+          /* the booking is still saved on the server */
+        }
         toast.success("Appointment booked successfully!");
       } else {
         console.error("Appointment save failed:", result.error);
@@ -433,10 +431,8 @@ function Booking() {
         <PinModal
           open={pinOpen}
           onClose={() => setPinOpen(false)}
-          onSuccess={(pin) => {
+          onSuccess={() => {
             setPinOpen(false);
-            sessionStorage.setItem("cmc_admin", "1");
-            sessionStorage.setItem("cmc_admin_pin", pin);
             navigate({ to: "/doctors" });
           }}
         />
@@ -452,17 +448,19 @@ function PinModal({
 }: {
   open: boolean;
   onClose: () => void;
-  onSuccess: (pin: string) => void;
+  onSuccess: () => void;
 }) {
   const [digits, setDigits] = useState<string[]>(["", "", "", "", "", ""]);
   const [error, setError] = useState<string | null>(null);
   const [shake, setShake] = useState(false);
+  const [busy, setBusy] = useState(false);
   const refs = useRef<Array<HTMLInputElement | null>>([]);
 
   useEffect(() => {
     if (open) {
       setDigits(["", "", "", "", "", ""]);
       setError(null);
+      setBusy(false);
       setTimeout(() => refs.current[0]?.focus(), 50);
     }
   }, [open]);
@@ -476,25 +474,28 @@ function PinModal({
     return () => window.removeEventListener("keydown", onKey);
   }, [open, onClose]);
 
-  const submit = (value: string) => {
-    if (verifyPin(value)) {
-      resetAttempts();
-      onSuccess(value);
-    } else {
-      const left = registerFailedAttempt();
-      setError(
-        left > 0
-          ? `Incorrect PIN. ${left} attempt${left === 1 ? "" : "s"} left this month.`
-          : `Access locked on this device until ${blockedUntilLabel()}.`,
-      );
+  const submit = async (value: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      // The PIN never leaves this request and is never stored in the browser.
+      // On success the server seals an httpOnly admin session cookie.
+      const result = await adminLogin({ data: { pin: value } });
+      if (result.ok) {
+        setError(null);
+        onSuccess();
+        return;
+      }
+
+      setError(result.error || "Incorrect PIN.");
       setShake(true);
       setTimeout(() => setShake(false), 500);
       setDigits(["", "", "", "", "", ""]);
-      if (left <= 0) {
-        setTimeout(onClose, 1200);
-        return;
-      }
       setTimeout(() => refs.current[0]?.focus(), 50);
+    } catch {
+      setError("Could not verify the PIN. Check your connection and try again.");
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -505,7 +506,7 @@ function PinModal({
     setDigits(next);
     setError(null);
     if (clean && i < 5) refs.current[i + 1]?.focus();
-    if (next.every((d) => d !== "")) submit(next.join(""));
+    if (next.every((d) => d !== "")) void submit(next.join(""));
   };
 
   const onKeyDown = (i: number, e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -521,7 +522,7 @@ function PinModal({
     const next = ["", "", "", "", "", ""];
     for (let i = 0; i < text.length; i++) next[i] = text[i];
     setDigits(next);
-    if (text.length === 6) submit(text);
+    if (text.length === 6) void submit(text);
     else refs.current[text.length]?.focus();
   };
 
@@ -580,6 +581,7 @@ function PinModal({
                 autoComplete="one-time-code"
                 maxLength={1}
                 value={d}
+                disabled={busy}
                 onChange={(e) => setDigitAt(i, e.target.value)}
                 onKeyDown={(e) => onKeyDown(i, e)}
                 onPaste={onPaste}
@@ -602,8 +604,7 @@ function PinModal({
             </p>
           ) : (
             <p className="mt-5 text-xs text-muted-foreground">
-              Unauthorized access is prohibited and logged. {attemptsLeft()} attempt
-              {attemptsLeft() === 1 ? "" : "s"} remaining this month.
+              Unauthorized access is prohibited and logged. Attempts are rate-limited on the server.
             </p>
           )}
 

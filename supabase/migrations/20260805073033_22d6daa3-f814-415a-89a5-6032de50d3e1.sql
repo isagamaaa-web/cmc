@@ -18,7 +18,10 @@ CREATE TABLE public.admin_config (
 GRANT ALL ON public.admin_config TO service_role;
 ALTER TABLE public.admin_config ENABLE ROW LEVEL SECURITY;
 
-INSERT INTO public.admin_config (id, pin_hash) VALUES (1, '9725b5bd63160f901688cb2e80f3a9ed13bf8b818e23aa31b849a199fc1f4b1b');
+-- The default PIN hash was removed from this migration: a 6-digit PIN hash is
+-- trivially brute-forced, and this repository is public. Staff access is now
+-- bootstrapped from the server-only ADMIN_STAFF_PIN secret and stored as a
+-- PBKDF2 hash in `app_settings`; see staff-auth.server.ts.
 
 INSERT INTO public.service_prices (title, price) VALUES
 ('Normal Check-up', '300 – 800 ETB'),

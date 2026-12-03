@@ -24,6 +24,20 @@ const FAQS = [
   },
 ];
 
+const EQUIPMENT_IMAGES = [
+  ...Array.from({ length: 13 }, (_, index) => {
+    const num = index + 1;
+    return {
+      src: `/picc/machine (${num}).jpg`,
+      alt: `Medical machine ${num} at Central Medium Clinic`,
+    };
+  }),
+  {
+    src: "/picc/FIA.jpg",
+    alt: "FIA medical machine at Central Medium Clinic",
+  },
+];
+
 export const Route = createFileRoute("/services")({
   head: () => ({
     meta: [
@@ -161,12 +175,12 @@ function Services() {
               <h2 className="text-2xl text-primary sm:text-3xl">Our Equipment</h2>
             </div>
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"].map((num) => (
-                <ScrollReveal key={`machine-${num}`} delay={80 + Number(num) * 30}>
+              {EQUIPMENT_IMAGES.map((image, index) => (
+                <ScrollReveal key={image.src} delay={80 + (index + 1) * 30}>
                   <GlassCard className="h-full p-4">
                     <img
-                      src={`/picc/machine (${num}).jpg`}
-                      alt={`Medical machine ${num} at Central Medium Clinic`}
+                      src={image.src}
+                      alt={image.alt}
                       className="w-full h-48 object-cover rounded-md"
                     />
                     <div className="p-3">

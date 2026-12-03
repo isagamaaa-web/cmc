@@ -9,6 +9,8 @@
  * Nothing in this module may ever be imported from client-reachable code.
  */
 
+import { isSupabaseHost, safeOutboundUrl } from "@/lib/security.server";
+
 const CHATBOT_KEY = "chatbot";
 const DATABASE_KEY = "database";
 
@@ -31,11 +33,45 @@ const DEFAULT_CHAT_MODEL = "google/gemini-2.5-flash";
 
 /* ------------------------------------------------------------------ crypto */
 
-async function encKey(): Promise<CryptoKey> {
-  const secret = process.env["APP_SETTINGS_ENC_KEY"];
-  if (!secret) throw new Error("Missing APP_SETTINGS_ENC_KEY");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(secret));
-  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+const PBKDF2_ITERATIONS = 210_000;
+const PBKDF2_SALT = "cmc::app-settings::v2";
+const encoder = new TextEncoder();
+
+function secret(): string {
+  const value = process.env["APP_SETTINGS_ENC_KEY"];
+  if (!value) throw new Error("Missing APP_SETTINGS_ENC_KEY");
+  return value;
+}
+
+/**
+ * `v2` derives the AES key with PBKDF2 (slow, salted). `v1` is the original
+ * raw SHA-256 derivation and is kept only so previously stored values can still
+ * be decrypted; everything new is written as `v2`.
+ */
+async function encKey(version: "v1" | "v2"): Promise<CryptoKey> {
+  if (version === "v1") {
+    const digest = await crypto.subtle.digest("SHA-256", encoder.encode(secret()));
+    return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, [
+      "encrypt",
+      "decrypt",
+    ]);
+  }
+
+  const base = await crypto.subtle.importKey("raw", encoder.encode(secret()), "PBKDF2", false, [
+    "deriveKey",
+  ]);
+  return crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: encoder.encode(PBKDF2_SALT),
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    base,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
 }
 
 function toB64(bytes: Uint8Array): string {
@@ -55,19 +91,21 @@ async function encrypt(plain: string): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const buf = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
-    await encKey(),
+    await encKey("v2"),
     new TextEncoder().encode(plain),
   );
-  return `v1.${toB64(iv)}.${toB64(new Uint8Array(buf))}`;
+  return `v2.${toB64(iv)}.${toB64(new Uint8Array(buf))}`;
 }
 
 async function decrypt(payload: string): Promise<string | null> {
   const parts = payload.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") return null;
+  if (parts.length !== 3) return null;
+  const version = parts[0];
+  if (version !== "v1" && version !== "v2") return null;
   try {
     const buf = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: fromB64(parts[1]!) },
-      await encKey(),
+      await encKey(version),
       fromB64(parts[2]!),
     );
     return new TextDecoder().decode(buf);
@@ -170,7 +208,9 @@ export async function getChatbotConfig(): Promise<ChatbotSettings & { custom: bo
     }
     return {
       apiKey: stored.apiKey,
-      baseUrl: stored.baseUrl || DEFAULT_CHAT_BASE_URL,
+      baseUrl:
+        safeOutboundUrl(stored.baseUrl || DEFAULT_CHAT_BASE_URL)?.href.replace(/\/+$/, "") ??
+        DEFAULT_CHAT_BASE_URL,
       model: stored.model || DEFAULT_CHAT_MODEL,
       custom: true,
       fallback,
@@ -206,7 +246,14 @@ export async function testChatbotConfig(cfg: ChatbotSettings): Promise<string | 
     if (isFallbackApiKey(cfg.apiKey)) {
       return "This API key is not valid. A Lovable AI Gateway key must start with sk_ or sk-.";
     }
-    const res = await fetch(`${cfg.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
+
+    // SSRF guard: only public HTTPS endpoints are allowed.
+    const base = safeOutboundUrl(cfg.baseUrl);
+    if (!base) {
+      return "Enter a public HTTPS endpoint. Private, loopback and metadata addresses are blocked.";
+    }
+
+    const res = await fetch(`${base.href.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${cfg.apiKey}` },
       body: JSON.stringify({
@@ -214,6 +261,7 @@ export async function testChatbotConfig(cfg: ChatbotSettings): Promise<string | 
         messages: [{ role: "user", content: "ping" }],
         max_tokens: 5,
       }),
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) return null;
     if (res.status === 401 || res.status === 403) return "The provider rejected this API key.";
@@ -231,13 +279,18 @@ export async function testChatbotConfig(cfg: ChatbotSettings): Promise<string | 
 export async function getDatabaseConfig(): Promise<DatabaseSettings & { custom: boolean }> {
   const stored = await readSetting<Partial<DatabaseSettings>>(DATABASE_KEY);
   if (stored?.url && stored.secretKey) {
-    return {
-      url: stored.url,
-      projectId: stored.projectId ?? "",
-      publishableKey: stored.publishableKey ?? "",
-      secretKey: stored.secretKey,
-      custom: true,
-    };
+    // Ignore a stored value that no longer passes the SSRF guard.
+    if (!safeOutboundUrl(stored.url, { allowHost: isSupabaseHost })) {
+      console.warn("[integrations] Stored database URL failed validation; using built-in project.");
+    } else {
+      return {
+        url: stored.url.replace(/\/+$/, ""),
+        projectId: stored.projectId ?? "",
+        publishableKey: stored.publishableKey ?? "",
+        secretKey: stored.secretKey,
+        custom: true,
+      };
+    }
   }
   return {
     url: process.env["SUPABASE_URL"] ?? "",
@@ -258,10 +311,16 @@ export async function resetDatabaseConfig(): Promise<void> {
 
 /** Verifies credentials against the target project before storing them. */
 export async function testDatabaseConfig(cfg: DatabaseSettings): Promise<string | null> {
-  const base = cfg.url.replace(/\/+$/, "");
+  // SSRF guard: only Supabase-hosted HTTPS projects are accepted.
+  const base = safeOutboundUrl(cfg.url, { allowHost: isSupabaseHost });
+  if (!base) {
+    return "Enter your Supabase project URL (https://<project>.supabase.co). Other hosts are blocked.";
+  }
+
   try {
-    const res = await fetch(`${base}/rest/v1/bookings?select=id&limit=1`, {
+    const res = await fetch(`${base.href.replace(/\/+$/, "")}/rest/v1/bookings?select=id&limit=1`, {
       headers: { apikey: cfg.secretKey, Authorization: `Bearer ${cfg.secretKey}` },
+      signal: AbortSignal.timeout(15_000),
     });
     if (res.ok) return null;
     if (res.status === 401 || res.status === 403) return "The project rejected the secret key.";

@@ -1,6 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { z } from "zod";
 import type { Database } from "@/integrations/supabase/types";
+import { ALL_SERVICES } from "@/lib/clinic-data";
 
 /**
  * Appointment persistence.
@@ -9,6 +10,12 @@ import type { Database } from "@/integrations/supabase/types";
  * connection to Supabase. The server holds the service-role credentials, which
  * means bookings keep working even when the patient's device cannot reach the
  * Supabase host directly (a common cause of the "you are offline" false alarm).
+ *
+ * Access rules:
+ *  - Booking is public but rate-limited.
+ *  - Reading/writing one appointment requires the capability token issued when
+ *    the booking was created (or claimed with the phone number on file).
+ *  - Staff operations require the sealed admin session cookie.
  */
 
 export type AppointmentRow = Database["public"]["Tables"]["appointments"]["Row"];
@@ -19,49 +26,49 @@ const PHONE = z
   .trim()
   .regex(/^\+251[0-9]{9}$/, "Phone must be +251 followed by 9 digits");
 const EMAIL = z.string().trim().email().max(120);
+const SERVICE = z
+  .string()
+  .trim()
+  .min(1)
+  .max(120)
+  .refine((value) => ALL_SERVICES.includes(value), "Unknown service");
+
+function dateInRange(value: string): boolean {
+  const today = new Date().toISOString().slice(0, 10);
+  const max = new Date();
+  max.setDate(max.getDate() + 60);
+  return value >= today && value <= max.toISOString().slice(0, 10);
+}
+
 const DATE = z
   .string()
   .trim()
-  .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD");
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be YYYY-MM-DD")
+  .refine(dateInRange, "Date must be between today and 60 days ahead");
+const TOKEN = z.string().trim().min(1).max(200);
 
 const bookingInput = z.object({
   id: ID.optional(),
-  name: z.string().trim().min(2).max(80),
+  name: z
+    .string()
+    .trim()
+    .min(2)
+    .max(80)
+    .regex(/^[\p{L}\p{M}\s.'-]+$/u, "Name contains unsupported characters"),
   phone: PHONE,
   email: EMAIL.optional().or(z.literal("")),
   date: DATE,
-  service: z.string().trim().min(1).max(120),
+  service: SERVICE,
   notes: z.string().trim().max(500).optional().or(z.literal("")),
 });
 
 const rescheduleInput = z.object({
   id: ID,
+  token: TOKEN,
   phone: PHONE,
   date: DATE,
-  service: z.string().trim().min(1).max(120),
+  service: SERVICE,
 });
-
-const pinInput = z.object({
-  pin: z.string().regex(/^[0-9]{6}$/),
-});
-
-/** Small in-memory throttle for privileged operations. */
-const attempts = new Map<string, { count: number; at: number }>();
-function tooManyAttempts(key: string): boolean {
-  const now = Date.now();
-  const current = attempts.get(key);
-  if (!current || now - current.at > 60_000) {
-    attempts.set(key, { count: 1, at: now });
-    return false;
-  }
-  current.count += 1;
-  return current.count > 20;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const buffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
 
 /**
  * The Supabase host can be flaky on some networks. Retry transient failures a
@@ -83,69 +90,24 @@ async function retryRequest<T>(
 
 const hasError = (result: { error: unknown }) => !!result.error;
 
-const PIN_SALT = "cmc::staff::v1::";
-const PIN_SETTING_KEY = "staff_pin_hash";
-const DEFAULT_STAFF_PIN = "999950";
-
-async function saveStaffPinHash(pin: string): Promise<void> {
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  await supabaseAdmin.from("app_settings").upsert(
-    {
-      key: PIN_SETTING_KEY,
-      value: await sha256Hex(PIN_SALT + pin),
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: "key" },
-  );
-}
-
-/**
- * Verifies the staff PIN against the hash stored in the private `app_settings`
- * table (service-role only). On a fresh database the default PIN is seeded.
- */
-async function verifyStaffPin(pin: string): Promise<boolean> {
-  const envPin = process.env["ADMIN_STAFF_PIN"];
-  if (envPin && pin === envPin) return true;
-
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const { data, error } = await supabaseAdmin
-    .from("app_settings")
-    .select("value")
-    .eq("key", PIN_SETTING_KEY)
-    .maybeSingle();
-
-  const given = await sha256Hex(PIN_SALT + pin);
-  if (error) {
-    // Table unavailable: fall back to the default PIN rather than locking staff out.
-    return pin === DEFAULT_STAFF_PIN;
+/** Request-scoped rate limiting keyed by the client address. */
+async function limit(bucket: string, max: number, windowMs: number) {
+  const [{ getRequest }, { clientIp, rateLimit }] = await Promise.all([
+    import("@tanstack/react-start/server"),
+    import("@/lib/security.server"),
+  ]);
+  let ip = "unknown";
+  try {
+    ip = clientIp(getRequest().headers);
+  } catch {
+    /* fall back to the shared bucket */
   }
-
-  const stored = (data as { value?: string } | null)?.value;
-  if (stored) return given === stored;
-
-  // First use — seed the default PIN, then let the caller proceed.
-  if (pin !== DEFAULT_STAFF_PIN) return false;
-  await saveStaffPinHash(pin);
-  return true;
+  return rateLimit(`${bucket}:${ip}`, max, windowMs);
 }
 
-export const setStaffPin = createServerFn({ method: "POST" })
-  .validator((data: unknown) =>
-    z
-      .object({
-        currentPin: z.string().regex(/^[0-9]{6}$/),
-        newPin: z.string().regex(/^[0-9]{6}$/),
-      })
-      .parse(data),
-  )
-  .handler(async ({ data }) => {
-    if (tooManyAttempts("set-pin"))
-      return { ok: false as const, error: "Too many attempts. Try again shortly." };
-    if (!(await verifyStaffPin(data.currentPin)))
-      return { ok: false as const, error: "Current PIN is incorrect." };
-    await saveStaffPinHash(data.newPin);
-    return { ok: true as const };
-  });
+function normalizePhone(value: string | null | undefined): string {
+  return (value ?? "").replace(/[^0-9]/g, "");
+}
 
 /** Folds the optional email into the free-text notes column (the table has no email column). */
 function composeNotes(email?: string, notes?: string): string | null {
@@ -158,7 +120,19 @@ function composeNotes(email?: string, notes?: string): string | null {
 export const createAppointment = createServerFn({ method: "POST" })
   .validator((data: unknown) => bookingInput.parse(data))
   .handler(async ({ data }) => {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const gate = await limit("booking", 10, 10 * 60_000);
+    if (!gate.ok) {
+      return {
+        ok: false as const,
+        error: `Too many booking attempts. Please try again in ${gate.retryAfter} seconds.`,
+      };
+    }
+
+    const [{ supabaseAdmin }, { appointmentToken }] = await Promise.all([
+      import("@/integrations/supabase/client.server"),
+      import("@/lib/security.server"),
+    ]);
+
     const id = data.id ?? crypto.randomUUID();
     const { error } = await retryRequest(
       async () =>
@@ -175,22 +149,46 @@ export const createAppointment = createServerFn({ method: "POST" })
     );
 
     if (error) {
-      // A retry of an already-saved booking (same id) counts as success.
-      if ((error as { code?: string }).code === "23505") return { ok: true as const, id };
+      // A retry of an already-saved booking (same id) counts as success, but the
+      // capability token is only released when the phone number also matches.
+      if ((error as { code?: string }).code === "23505") {
+        const { data: existing } = await supabaseAdmin
+          .from("appointments")
+          .select("phone")
+          .eq("id", id)
+          .maybeSingle();
+        if (
+          normalizePhone((existing as { phone?: string } | null)?.phone) ===
+          normalizePhone(data.phone)
+        ) {
+          return { ok: true as const, id, token: await appointmentToken(id) };
+        }
+      }
       console.error("[appointments] insert failed:", error.message);
       return { ok: false as const, error: "Could not save the appointment. Please try again." };
     }
-    return { ok: true as const, id };
+
+    return { ok: true as const, id, token: await appointmentToken(id) };
   });
 
 /**
- * Patient-safe status lookup used by the reschedule page. It only returns the
- * existence and status of a specific appointment id; it never returns patient
- * details or the full appointment list.
+ * Patient-safe status lookup used by the reschedule page. An invalid token is
+ * indistinguishable from a missing appointment, so the endpoint cannot be used
+ * to enumerate bookings.
  */
 export const getAppointmentStatus = createServerFn({ method: "POST" })
-  .validator((data: unknown) => z.object({ id: ID }).parse(data))
+  .validator((data: unknown) => z.object({ id: ID, token: TOKEN }).parse(data))
   .handler(async ({ data }) => {
+    const gate = await limit("status", 60, 60_000);
+    if (!gate.ok) {
+      return { ok: false as const, error: "Too many checks. Please try again shortly." };
+    }
+
+    const { verifyAppointmentToken } = await import("@/lib/security.server");
+    if (!(await verifyAppointmentToken(data.id, data.token))) {
+      return { ok: true as const, found: false as const, status: null };
+    }
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: row, error } = await retryRequest(
       async () =>
@@ -212,9 +210,88 @@ export const getAppointmentStatus = createServerFn({ method: "POST" })
     return { ok: true as const, found: true as const, status: status.toLowerCase() };
   });
 
+/**
+ * One-time ownership upgrade for bookings created before capability tokens
+ * existed. The caller must prove it knows the phone number already stored on
+ * the appointment; success returns the same token a new booking would receive.
+ */
+export const claimAppointment = createServerFn({ method: "POST" })
+  .validator((data: unknown) => z.object({ id: ID, phone: PHONE }).parse(data))
+  .handler(async ({ data }) => {
+    const [{ getRequest }, { clientIp, rateLimit, appointmentToken }] = await Promise.all([
+      import("@tanstack/react-start/server"),
+      import("@/lib/security.server"),
+    ]);
+
+    let ip = "unknown";
+    try {
+      ip = clientIp(getRequest().headers);
+    } catch {
+      /* shared bucket */
+    }
+    const byIp = rateLimit(`claim:ip:${ip}`, 10, 60_000);
+    if (!byIp.ok) {
+      return { ok: false as const, error: "Too many attempts. Please try again shortly." };
+    }
+    const byId = rateLimit(`claim:id:${data.id}`, 5, 60_000);
+    if (!byId.ok) {
+      return { ok: false as const, error: "Too many attempts. Please try again shortly." };
+    }
+
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: row, error } = await retryRequest(
+      async () =>
+        await supabaseAdmin
+          .from("appointments")
+          .select("id,phone,status")
+          .eq("id", data.id)
+          .maybeSingle(),
+      hasError,
+    );
+
+    if (error) {
+      console.error("[appointments] claim read failed:", error.message);
+      return { ok: false as const, error: "Could not verify the appointment." };
+    }
+    if (!row) {
+      return {
+        ok: false as const,
+        code: "not_found" as const,
+        error: "No appointment found. Please book an appointment first.",
+      };
+    }
+    if (normalizePhone((row as { phone?: string }).phone) !== normalizePhone(data.phone)) {
+      return {
+        ok: false as const,
+        code: "forbidden" as const,
+        error: "We couldn't verify this appointment. Please book a new appointment.",
+      };
+    }
+
+    return {
+      ok: true as const,
+      token: await appointmentToken(data.id),
+      status: (((row as { status?: string | null }).status ?? "pending") + "").toLowerCase(),
+    };
+  });
+
 export const rescheduleAppointment = createServerFn({ method: "POST" })
   .validator((data: unknown) => rescheduleInput.parse(data))
   .handler(async ({ data }) => {
+    const gate = await limit("reschedule", 20, 60_000);
+    if (!gate.ok) {
+      return { ok: false as const, error: "Too many attempts. Please try again shortly." };
+    }
+
+    const { verifyAppointmentToken } = await import("@/lib/security.server");
+    if (!(await verifyAppointmentToken(data.id, data.token))) {
+      return {
+        ok: false as const,
+        code: "forbidden" as const,
+        error: "We couldn't verify this appointment. Please book a new appointment.",
+      };
+    }
+
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
     // Rescheduling is only valid for an appointment that still exists and has
@@ -305,14 +382,30 @@ export const rescheduleAppointment = createServerFn({ method: "POST" })
     return { ok: true as const, synced: true };
   });
 
-export const listAppointments = createServerFn({ method: "GET" }).handler(async () => {
+/** Staff-only. Requires the sealed admin session; never accepts a PIN. */
+export const listAppointments = createServerFn({ method: "POST" }).handler(async () => {
+  const auth = await import("@/lib/staff-auth.server");
+  if (!(await auth.isAdmin())) {
+    return { ok: false as const, error: "Unauthorized.", rows: [] as AppointmentRow[] };
+  }
+
+  const gate = await limit("admin-list", 60, 60_000);
+  if (!gate.ok) {
+    return {
+      ok: false as const,
+      error: "Too many requests. Please try again shortly.",
+      rows: [] as AppointmentRow[],
+    };
+  }
+
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
   const { data, error } = await retryRequest(
     async () =>
       await supabaseAdmin
         .from("appointments")
         .select("*")
-        .order("created_at", { ascending: false }),
+        .order("created_at", { ascending: false })
+        .limit(2000),
     hasError,
   );
 
@@ -328,12 +421,12 @@ export const listAppointments = createServerFn({ method: "GET" }).handler(async 
 });
 
 export const setAppointmentDone = createServerFn({ method: "POST" })
-  .validator((data: unknown) => pinInput.extend({ id: ID, done: z.boolean() }).parse(data))
+  .validator((data: unknown) => z.object({ id: ID, done: z.boolean() }).parse(data))
   .handler(async ({ data }) => {
-    if (tooManyAttempts(`status:${data.id}`))
-      return { ok: false as const, error: "Too many attempts. Try again shortly." };
-    if (!(await verifyStaffPin(data.pin)))
-      return { ok: false as const, error: "Incorrect staff PIN." };
+    const auth = await import("@/lib/staff-auth.server");
+    if (!(await auth.isAdmin())) {
+      return { ok: false as const, error: "Please sign in again to make changes." };
+    }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: rows, error } = await retryRequest(
@@ -351,16 +444,18 @@ export const setAppointmentDone = createServerFn({ method: "POST" })
       return { ok: false as const, error: "Could not update the appointment status." };
     }
     if (!rows?.length) return { ok: false as const, error: "Appointment not found." };
+
+    await auth.recordAudit(data.done ? "appointment_done" : "appointment_reopened", data.id);
     return { ok: true as const };
   });
 
 export const deleteAppointment = createServerFn({ method: "POST" })
-  .validator((data: unknown) => pinInput.extend({ id: ID }).parse(data))
+  .validator((data: unknown) => z.object({ id: ID }).parse(data))
   .handler(async ({ data }) => {
-    if (tooManyAttempts(`delete:${data.id}`))
-      return { ok: false as const, error: "Too many attempts. Try again shortly." };
-    if (!(await verifyStaffPin(data.pin)))
-      return { ok: false as const, error: "Incorrect staff PIN." };
+    const auth = await import("@/lib/staff-auth.server");
+    if (!(await auth.isAdmin())) {
+      return { ok: false as const, error: "Please sign in again to make changes." };
+    }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const { data: rows, error } = await retryRequest(
@@ -373,5 +468,38 @@ export const deleteAppointment = createServerFn({ method: "POST" })
       return { ok: false as const, error: "Could not delete the appointment." };
     }
     if (!rows?.length) return { ok: false as const, error: "Appointment not found." };
+
+    await auth.recordAudit("appointment_deleted", data.id);
+    return { ok: true as const };
+  });
+
+/** Changes the staff PIN. Requires a live admin session plus the current PIN. */
+export const setStaffPin = createServerFn({ method: "POST" })
+  .validator((data: unknown) =>
+    z
+      .object({
+        currentPin: z.string().regex(/^[0-9]{6}$/),
+        newPin: z.string().regex(/^[0-9]{6}$/),
+      })
+      .parse(data),
+  )
+  .handler(async ({ data }) => {
+    const auth = await import("@/lib/staff-auth.server");
+    if (!(await auth.isAdmin())) {
+      return { ok: false as const, error: "Please sign in again to change the PIN." };
+    }
+
+    const gate = await limit("set-pin", 5, 10 * 60_000);
+    if (!gate.ok) {
+      return { ok: false as const, error: "Too many attempts. Try again shortly." };
+    }
+    if (!(await auth.verifyStaffPin(data.currentPin))) {
+      return { ok: false as const, error: "Current PIN is incorrect." };
+    }
+    if (!(await auth.setStaffPinHash(data.newPin))) {
+      return { ok: false as const, error: "Could not save the new PIN. Please try again." };
+    }
+
+    await auth.recordAudit("pin_changed");
     return { ok: true as const };
   });

@@ -9,7 +9,6 @@ const model = "google/gemini-2.5-flash";
 
 console.log("Config:", {
   apiKeyPresent: !!apiKey,
-  keyPrefix: apiKey?.slice(0, 10),
   baseUrl,
   model,
 });

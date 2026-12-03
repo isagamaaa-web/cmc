@@ -8,6 +8,30 @@ export type Database = {
   };
   public: {
     Tables: {
+      admin_audit: {
+        Row: {
+          action: string;
+          at: string;
+          detail: string | null;
+          id: string;
+          target_id: string | null;
+        };
+        Insert: {
+          action: string;
+          at?: string;
+          detail?: string | null;
+          id?: string;
+          target_id?: string | null;
+        };
+        Update: {
+          action?: string;
+          at?: string;
+          detail?: string | null;
+          id?: string;
+          target_id?: string | null;
+        };
+        Relationships: [];
+      };
       admin_config: {
         Row: {
           id: number;

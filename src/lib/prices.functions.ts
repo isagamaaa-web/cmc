@@ -29,24 +29,7 @@ export const listPrices = createServerFn({ method: "GET" }).handler(async () => 
   return (data ?? []) as PriceRow[];
 });
 
-// Very small in-memory throttle for the privileged write path.
-const hits = new Map<string, { n: number; t: number }>();
-function throttled(ip: string) {
-  const now = Date.now();
-  const cur = hits.get(ip);
-  if (!cur || now - cur.t > 60_000) {
-    hits.set(ip, { n: 1, t: now });
-    return false;
-  }
-  cur.n += 1;
-  return cur.n > 20;
-}
-
-async function sha256Hex(input: string) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-}
-
+// Write access requires a live admin session plus the current staff PIN.
 export const updatePrices = createServerFn({ method: "POST" })
   .validator((data: unknown) =>
     z
@@ -60,29 +43,33 @@ export const updatePrices = createServerFn({ method: "POST" })
       .parse(data),
   )
   .handler(async ({ data }) => {
-    const { getRequest } = await import("@tanstack/react-start/server");
-    const req = getRequest();
-    const ip =
-      req.headers.get("cf-connecting-ip") ??
-      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-      "unknown";
-    if (throttled(ip))
+    const [{ getRequest }, { clientIp, rateLimit }, auth] = await Promise.all([
+      import("@tanstack/react-start/server"),
+      import("@/lib/security.server"),
+      import("@/lib/staff-auth.server"),
+    ]);
+
+    if (!(await auth.isAdmin())) {
+      return { ok: false as const, error: "Please sign in again." };
+    }
+
+    let ip = "unknown";
+    try {
+      ip = clientIp(getRequest().headers);
+    } catch {
+      /* shared bucket */
+    }
+    const gate = rateLimit(`prices:${ip}`, 10, 60_000);
+    if (!gate.ok) {
       return { ok: false as const, error: "Too many attempts. Try again shortly." };
+    }
 
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { getDataClient } = await import("@/lib/integrations.server");
-    const dataDb = await getDataClient();
-
-    const { data: cfg } = await supabaseAdmin
-      .from("admin_config")
-      .select("pin_hash")
-      .eq("id", 1)
-      .maybeSingle();
-    const expected = (cfg as { pin_hash?: string } | null)?.pin_hash ?? "";
-    const given = await sha256Hex(`cmc-price-admin:${data.pin}`);
-    if (!expected || given !== expected) {
+    if (!(await auth.verifyStaffPin(data.pin))) {
       return { ok: false as const, error: "Incorrect staff PIN." };
     }
+
+    const { getDataClient } = await import("@/lib/integrations.server");
+    const dataDb = await getDataClient();
 
     const rows = data.updates.map((u) => ({
       title: u.title,
@@ -93,5 +80,7 @@ export const updatePrices = createServerFn({ method: "POST" })
       onConflict: "title",
     });
     if (error) return { ok: false as const, error: "Could not save prices. Try again." };
+
+    await auth.recordAudit("prices_updated", null, `${rows.length} row(s)`);
     return { ok: true as const, saved: rows.length };
   });

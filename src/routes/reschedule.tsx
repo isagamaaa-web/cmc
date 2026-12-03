@@ -8,8 +8,19 @@ import { toast } from "sonner";
 import { GlassCard } from "@/components/GlassCard";
 import { ScrollReveal } from "@/components/ScrollReveal";
 import { ALL_SERVICES, CLINIC } from "@/lib/clinic-data";
-import { findMyBooking, setBookingDone, updateBooking, type StoredBooking } from "@/lib/bookings";
-import { getAppointmentStatus, rescheduleAppointment } from "@/lib/appointments.functions";
+import {
+  clearMyData,
+  findMyBooking,
+  setBookingAccessToken,
+  setBookingDone,
+  updateBooking,
+  type StoredBooking,
+} from "@/lib/bookings";
+import {
+  claimAppointment,
+  getAppointmentStatus,
+  rescheduleAppointment,
+} from "@/lib/appointments.functions";
 
 const MAX_DAYS_AHEAD = 60;
 const todayISO = () => new Date().toISOString().split("T")[0];
@@ -121,7 +132,32 @@ function Reschedule() {
       }
 
       try {
-        const result = await getAppointmentStatus({ data: { id: found.id } });
+        // Older devices may hold a booking from before capability tokens
+        // existed. Claim it once by proving the phone number on file, then use
+        // the server-issued token for every later request.
+        let accessToken = found.accessToken;
+        if (!accessToken) {
+          const claim = await claimAppointment({
+            data: { id: found.id, phone: found.phone },
+          });
+          if (cancelled) return;
+          if (!claim.ok) {
+            if ("code" in claim && (claim.code === "not_found" || claim.code === "forbidden")) {
+              setBlocked("not_found");
+              setChecking(false);
+              return;
+            }
+            setBlocked("check_failed");
+            setChecking(false);
+            return;
+          }
+          accessToken = claim.token;
+          setBookingAccessToken(found.id, accessToken);
+        }
+
+        const result = await getAppointmentStatus({
+          data: { id: found.id, token: accessToken },
+        });
         if (cancelled) return;
         if (!result.ok) {
           setBlocked("check_failed");
@@ -138,7 +174,7 @@ function Reschedule() {
           blockAndGoToBooking("done");
           return;
         }
-        setBooking(found);
+        setBooking({ ...found, accessToken });
         setChecking(false);
       } catch {
         if (!cancelled) {
@@ -172,6 +208,7 @@ function Reschedule() {
 }
 
 function BlockedReschedule({ reason, onRetry }: { reason: BlockReason; onRetry: () => void }) {
+  const navigate = useNavigate();
   const copy: Record<BlockReason, { title: string; body: string }> = {
     no_booking: {
       title: "No appointment to reschedule",
@@ -236,6 +273,16 @@ function BlockedReschedule({ reason, onRetry }: { reason: BlockReason; onRetry: 
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Link>
           </div>
+          <button
+            type="button"
+            onClick={() => {
+              clearMyData();
+              navigate({ to: "/booking", replace: true });
+            }}
+            className="mt-5 text-xs font-semibold text-muted-foreground underline-offset-4 hover:text-primary hover:underline"
+          >
+            This isn't my appointment — clear this device
+          </button>
         </GlassCard>
       </div>
     </section>
@@ -300,7 +347,7 @@ function RescheduleForm({
       // before changing anything. Update the server first so a rejected
       // reschedule never leaves a misleading local copy.
       const result = await rescheduleAppointment({
-        data: { id: booking.id, ...patch },
+        data: { id: booking.id, token: booking.accessToken ?? "", ...patch },
       });
 
       if (!result.ok) {
@@ -316,7 +363,7 @@ function RescheduleForm({
           navigate({ to: "/booking", replace: true });
           return;
         }
-        if (code === "not_found") {
+        if (code === "not_found" || code === "forbidden") {
           toast.error(result.error);
           try {
             sessionStorage.setItem("cmc_no_appointment", "1");
@@ -488,6 +535,16 @@ function RescheduleForm({
             <p className="mt-5 text-xs text-muted-foreground">
               Need help? Call {CLINIC.phones[0]} — we're open {CLINIC.hours}.
             </p>
+            <button
+              type="button"
+              onClick={() => {
+                clearMyData();
+                navigate({ to: "/booking", replace: true });
+              }}
+              className="mt-3 text-xs font-semibold text-muted-foreground underline-offset-4 hover:text-primary hover:underline"
+            >
+              This isn't me — clear this device
+            </button>
           </GlassCard>
         </ScrollReveal>
       </div>

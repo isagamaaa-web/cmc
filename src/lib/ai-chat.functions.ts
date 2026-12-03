@@ -1,5 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
-import { getRequestHeader, getRequestHost, getRequestIP } from "@tanstack/react-start/server";
+import { getRequest, getRequestHeader, getRequestHost } from "@tanstack/react-start/server";
 import { z } from "zod";
 
 const MessageSchema = z
@@ -84,14 +84,14 @@ const RATE_LIMIT = { windowMs: 60_000, max: 12 };
 const BURST_LIMIT = { windowMs: 5_000, max: 3 };
 const hits = new Map<string, number[]>();
 
-function rateLimited(key: string): boolean {
+function rateLimited(key: string, max = RATE_LIMIT.max, burstMax = BURST_LIMIT.max): boolean {
   const now = Date.now();
   const recent = (hits.get(key) ?? []).filter((t) => now - t < RATE_LIMIT.windowMs);
   recent.push(now);
   hits.set(key, recent);
   if (hits.size > 5000) hits.clear();
   const burst = recent.filter((t) => now - t < BURST_LIMIT.windowMs).length;
-  return recent.length > RATE_LIMIT.max || burst > BURST_LIMIT.max;
+  return recent.length > max || burst > burstMax;
 }
 
 /** Reject cross-origin callers: the chatbot broker only serves this app. */
@@ -138,8 +138,14 @@ export const chatWithClinicAI = createServerFn({ method: "POST" })
     if (!sameOrigin()) {
       return { reply: "This assistant can only be used from the clinic's website." };
     }
-    const ip = getRequestIP({ xForwardedFor: true }) ?? "unknown";
-    if (rateLimited(ip)) {
+    const { clientIp } = await import("@/lib/security.server");
+    let ip = "unknown";
+    try {
+      ip = clientIp(getRequest().headers);
+    } catch {
+      /* shared bucket */
+    }
+    if (rateLimited(`ip:${ip}`) || rateLimited("global", 120, 40)) {
       return {
         reply: "You're sending messages very quickly — please wait a moment and try again.",
       };
@@ -148,11 +154,9 @@ export const chatWithClinicAI = createServerFn({ method: "POST" })
     const { getChatbotConfig, getChatbotFallbackReply } = await import("@/lib/integrations.server");
     const ai = await getChatbotConfig();
     console.log("Chatbot config loaded:", {
-      baseUrl: ai.baseUrl,
       model: ai.model,
       custom: ai.custom,
       apiKeyPresent: !!ai.apiKey,
-      keyPrefix: ai.apiKey?.slice(0, 8),
       fallback: ai.fallback,
     });
     if (ai.fallback) {
@@ -192,18 +196,15 @@ export const chatWithClinicAI = createServerFn({ method: "POST" })
         model: ai.model,
         messages: [{ role: "system", content: SYSTEM_PROMPT }, ...safeMessages],
       }),
+      signal: AbortSignal.timeout(30_000),
     });
 
     if (!res.ok) {
-      const body = await res.text();
-      console.error("Chatbot API Error:", {
+      // Never log the key or the provider body: both may contain secrets.
+      console.error("[chatbot] provider error", {
         status: res.status,
         statusText: res.statusText,
-        body,
-        baseUrl: ai.baseUrl,
         model: ai.model,
-        apiKeyPresent: !!ai.apiKey,
-        keyPrefix: ai.apiKey?.slice(0, 6),
       });
       if (res.status === 429) {
         return {
@@ -216,7 +217,7 @@ export const chatWithClinicAI = createServerFn({ method: "POST" })
             "Our AI service needs a top-up. Please call us at 0912-22-49-71 for immediate help.",
         };
       }
-      throw new Error(`AI gateway ${res.status}: ${body}`);
+      throw new Error(`AI gateway error ${res.status}`);
     }
     const json = (await res.json()) as {
       choices?: Array<{ message?: { content?: string } }>;

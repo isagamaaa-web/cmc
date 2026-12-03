@@ -12,6 +12,11 @@ export type StoredBooking = {
   submittedAt: string;
   updatedAt?: string;
   done: boolean;
+  /**
+   * Server-issued capability token. Required to read or change this appointment
+   * from the reschedule page; knowing the id alone is not enough.
+   */
+  accessToken?: string;
 };
 
 const STORAGE_KEY = "cmc_bookings";
@@ -198,6 +203,38 @@ export function updateBooking(id: string, patch: Partial<StoredBooking>) {
 export function setBookingDone(id: string, done: boolean) {
   const list = loadBookings().map((b) => (b.id === id ? { ...b, done } : b));
   saveBookings(list);
+}
+
+/**
+ * Stores the server-issued capability token for a booking. This must not write
+ * an audit entry: it is bookkeeping, not a patient-visible change.
+ */
+export function setBookingAccessToken(id: string, accessToken: string) {
+  const list = loadBookings().map((b) => (b.id === id ? { ...b, accessToken } : b));
+  saveBookings(list);
+}
+
+/**
+ * Removes every trace of this device's bookings and local identifiers. Used by
+ * the "This isn't me" control on shared/kiosk devices.
+ */
+export function clearMyData() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(AUDIT_KEY);
+    localStorage.removeItem(DEVICE_KEY);
+    localStorage.removeItem("cmc_offline_queue");
+    localStorage.removeItem("cmc_admin_cred");
+    localStorage.removeItem("cmc_admin_attempts");
+  } catch {
+    /* ignore */
+  }
+  try {
+    // Expire the optional device cookie as well.
+    document.cookie = "cmc_did=; path=/; max-age=0; SameSite=Lax";
+  } catch {
+    /* ignore */
+  }
 }
 
 /** Most recent booking made from this device, if any. */

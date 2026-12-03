@@ -1,10 +1,20 @@
-import { addBooking, loadBookings, updateBooking, type StoredBooking } from "@/lib/bookings";
-import { createAppointment, rescheduleAppointment } from "@/lib/appointments.functions";
+import {
+  addBooking,
+  loadBookings,
+  setBookingAccessToken,
+  updateBooking,
+  type StoredBooking,
+} from "@/lib/bookings";
+import { createAppointment } from "@/lib/appointments.functions";
 
 /**
  * Offline submission queue.
- * Any booking or reschedule that fails to persist (storage error, offline, crash)
- * is parked here and replayed automatically as soon as the device is online again.
+ * Any booking that fails to persist (storage error, offline, crash) is parked
+ * here and replayed automatically as soon as the device is online again.
+ *
+ * Reschedules are intentionally not replayed from the queue: the server must
+ * verify the appointment status and the capability token live, so an offline
+ * reschedule could otherwise overwrite a completed appointment.
  */
 
 export type QueuedItem =
@@ -51,6 +61,7 @@ export function queueBooking(payload: StoredBooking) {
   ]);
 }
 
+/** Kept for backward compatibility with older builds. */
 export function queueReschedule(bookingId: string, payload: Partial<StoredBooking>) {
   saveQueue([
     ...loadQueue(),
@@ -62,7 +73,7 @@ export function queueSize(): number {
   return loadQueue().length;
 }
 
-/** Replays every queued item to the server. Items that still fail stay in the queue. */
+/** Replays every queued booking to the server. Items that still fail stay queued. */
 export async function flushQueue(): Promise<{ synced: number; remaining: number }> {
   const items = loadQueue();
   if (!items.length) return { synced: 0, remaining: 0 };
@@ -71,36 +82,36 @@ export async function flushQueue(): Promise<{ synced: number; remaining: number 
   let synced = 0;
 
   for (const item of items) {
+    if (item.kind !== "booking") {
+      // Legacy reschedule items cannot be replayed safely; drop them.
+      console.warn("[offline-queue] Discarding a queued reschedule; please reschedule online.");
+      continue;
+    }
+
     try {
-      if (item.kind === "booking") {
-        // Keep the local copy, but never duplicate it.
-        if (!loadBookings().some((b) => b.id === item.payload.id)) addBooking(item.payload);
-
-        const result = await createAppointment({
-          data: {
-            id: item.payload.id,
-            name: item.payload.name,
-            phone: item.payload.phone,
-            email: item.payload.email ?? "",
-            date: item.payload.date,
-            service: item.payload.service,
-            notes: item.payload.notes ?? "",
-          },
-        });
-        if (!result.ok) throw new Error(result.error);
-      } else {
-        updateBooking(item.bookingId, item.payload);
-        const local = loadBookings().find((b) => b.id === item.bookingId);
-        const phone = item.payload.phone ?? local?.phone;
-        const date = item.payload.date ?? local?.date;
-        const service = item.payload.service ?? local?.service;
-        if (!phone || !date || !service) throw new Error("Incomplete reschedule");
-
-        const result = await rescheduleAppointment({
-          data: { id: item.bookingId, phone, date, service },
-        });
-        if (!result.ok) throw new Error(result.error);
+      // Keep the local copy, but never duplicate it.
+      if (!loadBookings().some((b) => b.id === item.payload.id)) addBooking(item.payload);
+      const local = loadBookings().find((b) => b.id === item.payload.id);
+      if (local && item.payload.accessToken && !local.accessToken) {
+        updateBooking(item.payload.id, { accessToken: item.payload.accessToken });
       }
+
+      const result = await createAppointment({
+        data: {
+          id: item.payload.id,
+          name: item.payload.name,
+          phone: item.payload.phone,
+          email: item.payload.email ?? "",
+          date: item.payload.date,
+          service: item.payload.service,
+          notes: item.payload.notes ?? "",
+        },
+      });
+      if (!result.ok) throw new Error(result.error);
+
+      // The server issues the capability token; store it so this device can
+      // still reschedule the booking later.
+      setBookingAccessToken(item.payload.id, result.token);
       synced++;
     } catch {
       still.push(item);
