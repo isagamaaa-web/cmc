@@ -19,9 +19,7 @@ const PRICE = z
 
 export const listPrices = createServerFn({ method: "GET" }).handler(async () => {
   const { getDataClient } = await import("@/lib/integrations.server");
-  const { data, error } = await (
-    await getDataClient()
-  )
+  const { data, error } = await (await getDataClient())
     .from("service_prices")
     .select("title, price")
     .order("title");

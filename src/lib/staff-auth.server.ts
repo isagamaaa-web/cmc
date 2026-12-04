@@ -7,8 +7,8 @@
  * admin request.
  */
 
-import { getRequest, useSession } from "@tanstack/react-start/server";
-import { clientIp, constantTimeEqual, rateLimit, sha256Hex } from "@/lib/security.server";
+import { deleteCookie, getCookie, getRequest, setCookie } from "@tanstack/react-start/server";
+import { clientIp, constantTimeEqual, hmacHex, rateLimit, sha256Hex } from "@/lib/security.server";
 
 const PIN_SETTING_KEY = "staff_pin_hash";
 const LEGACY_SALT = "cmc::staff::v1::";
@@ -19,39 +19,61 @@ const SESSION_TTL_SECONDS = 60 * 60 * 8;
 
 /* ------------------------------- session -------------------------------- */
 
-function sessionPassword(): string {
-  const secret =
-    process.env["ADMIN_SESSION_SECRET"]?.trim() ||
-    process.env["SUPABASE_SERVICE_ROLE_KEY"]?.trim() ||
-    "";
-  if (secret.length < 32) {
-    throw new Error("Missing high-entropy ADMIN_SESSION_SECRET.");
-  }
-  return secret;
+type AdminSession = { admin: true; exp: number };
+
+function encodeBase64Url(value: string): string {
+  return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-async function adminSession() {
-  // TanStack Start's server session helper is named `useSession` but is not a
-  // React hook — it reads the request cookie and seals the response cookie.
-  // eslint-disable-next-line react-hooks/rules-of-hooks
-  return useSession<{ admin?: boolean }>({
-    password: sessionPassword(),
-    name: SESSION_NAME,
-    maxAge: SESSION_TTL_SECONDS,
-    cookie: {
-      httpOnly: true,
-      sameSite: "strict",
-      secure: process.env.NODE_ENV === "production",
-      path: "/",
-      maxAge: SESSION_TTL_SECONDS,
-    },
-  });
+function decodeBase64Url(value: string): string | null {
+  try {
+    const padded = value.replace(/-/g, "+").replace(/_/g, "/");
+    return atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+  } catch {
+    return null;
+  }
 }
+
+async function sealSession(session: AdminSession): Promise<string> {
+  const payload = encodeBase64Url(JSON.stringify(session));
+  const signature = await hmacHex(`admin-session:${payload}`);
+  return `${payload}.${signature}`;
+}
+
+async function readSession(): Promise<AdminSession | null> {
+  const raw = getCookie(SESSION_NAME);
+  if (!raw) return null;
+
+  const [payload, signature, ...rest] = raw.split(".");
+  if (!payload || !signature || rest.length) return null;
+
+  const expected = await hmacHex(`admin-session:${payload}`);
+  if (!constantTimeEqual(expected, signature)) return null;
+
+  const decoded = decodeBase64Url(payload);
+  if (!decoded) return null;
+
+  try {
+    const session = JSON.parse(decoded) as Partial<AdminSession>;
+    if (session.admin !== true) return null;
+    if (typeof session.exp !== "number" || session.exp * 1000 <= Date.now()) return null;
+    return { admin: true, exp: session.exp };
+  } catch {
+    return null;
+  }
+}
+
+const SESSION_COOKIE_OPTIONS = {
+  httpOnly: true,
+  sameSite: "strict" as const,
+  secure: process.env.NODE_ENV === "production",
+  path: "/",
+  maxAge: SESSION_TTL_SECONDS,
+};
 
 export async function isAdmin(): Promise<boolean> {
   try {
-    const session = await adminSession();
-    return session.data.admin === true;
+    return (await readSession()) !== null;
   } catch (error) {
     console.error("[auth] Could not read the admin session:", error);
     return false;
@@ -59,13 +81,16 @@ export async function isAdmin(): Promise<boolean> {
 }
 
 export async function beginAdminSession(): Promise<void> {
-  const session = await adminSession();
-  await session.update({ admin: true });
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+  setCookie(SESSION_NAME, await sealSession({ admin: true, exp }), SESSION_COOKIE_OPTIONS);
 }
 
 export async function endAdminSession(): Promise<void> {
-  const session = await adminSession();
-  await session.clear();
+  deleteCookie(SESSION_NAME, {
+    path: "/",
+    sameSite: "strict",
+    secure: process.env.NODE_ENV === "production",
+  });
 }
 
 /* -------------------------------- hashing -------------------------------- */

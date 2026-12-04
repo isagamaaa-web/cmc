@@ -12,4 +12,19 @@ export default defineConfig({
     // nitro/vite builds from this
     server: { entry: "server" },
   },
+  vite: {
+    // @tanstack/react-store imports the CommonJS shim directly. Pre-bundling it
+    // keeps Vite's dev server from serving the raw CJS file (which has no named
+    // `useSyncExternalStoreWithSelector` export).
+    optimizeDeps: {
+      include: [
+        "@tanstack/react-store",
+        "@tanstack/store",
+        "use-sync-external-store/shim/with-selector.js",
+      ],
+    },
+    resolve: {
+      dedupe: ["use-sync-external-store"],
+    },
+  },
 });
